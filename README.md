@@ -71,39 +71,50 @@ Queue preseeded with 50,000 jobs; throughput measured over a 15 s steady-state w
 
 Measures HTTP **ingestion** (`POST /v1/notifications`) in requests/sec. This is separate from the worker drain rate (jobs/sec) in the Performance table above.
 
-**Environment:** Windows + Docker Desktop, 1 ARQ worker, 1 uvicorn process, Redis 7, PostgreSQL 16  
+**Environment:** Windows + Docker Desktop, 4 ARQ workers, 1 uvicorn process, Redis 7, PostgreSQL 16  
 **Command:**  
-`locust -f benchmarks/locustfile.py --host http://localhost:8000 --headless -u 100 -r 20 -t 60s --html benchmarks/results/locust_report.html --csv benchmarks/results/locust`
+`locust -f benchmarks/locustfile.py --host http://localhost:8000 --headless -u 100 -r 20 -t 60s --html benchmarks/results/locust_4w_report.html --csv benchmarks/results/locust_4w`
 
 | Metric | Result |
 |---|---|
 | Users / spawn rate / duration | 100 / 20 per sec / 60 s |
-| Total requests | 10,922 |
-| Ingestion throughput | 186.6 req/s |
-| Latency p50 / p95 / p99 | 470 / 750 / 2500 ms |
-| 202 Accepted | 10,922 |
+| Total requests | 8,151 |
+| Ingestion throughput | 136.6 req/s |
+| Latency p50 / p95 / p99 | 650 / 2600 / 2800 ms |
+| 202 Accepted | 8,149 |
 | 429 (expected rate limit) | 0 *(rate limiting not exercised in this run)* |
-| Unexpected failures (5xx, timeouts) | 0 |
+| Unexpected failures (5xx, timeouts) | 2 (0.02% `ConnectionResetError` under concurrency) |
 
-> **Note on Ingestion Latency:** Observed latency was p50 470 ms, p99 2.5 s under 100 concurrent clients. Likely contributors (not isolated): `uvicorn --reload` file-watcher overhead and a single event loop on Windows/Docker Desktop.
+> **Note on Ingestion Latency:** Observed latency was p50 650 ms, p99 2.8 s under 100 concurrent clients. Likely contributors (not isolated): `uvicorn --reload` file-watcher overhead and a single event loop on Windows/Docker Desktop competing with 4 active worker processes.
 
 > **Note on Rate Limiting (0 × 429):** In this run, 0 × 429s occurred because the collision tasks in `locustfile.py` generated varied user IDs (`collision-user-{uuid4()}`), keeping each user below the 5 req/60s rate limit. (By system design, duplicate hits on the same user and key also return early without consuming rate-limit tokens via `COMBINED_LOCK_RATE_LIMIT_LUA`).
 > 
-> *Key Scoping:* Idempotency keys are assumed globally unique (UUIDs). While HTTP ingestion namespaces the initial lock per user (`idempotency:{user_id}:{idempotency_key}`), the worker state guard (`sent:{idempotency_key}`) and mock gateway deduplication operate globally. Varied user IDs therefore bypassed the per-user ingestion lock and exercised reconciliation collision at the ARQ worker layer.
+> *Key Scoping:* Idempotency keys are assumed globally unique (UUIDs). While HTTP ingestion namespaces the initial lock per user (`idempotency:{user_id}:{idempotency_key}`), the worker state guard (`sent:{idempotency_key}`) and mock gateway deduplication operate globally. Varied user IDs therefore bypassed the per-user ingestion lock and exercised the worker state guard (SENT short-circuit); the reconcile-lock path was hit once.
 
-**Correctness after the run** (from `GET /v1/admin/metrics`):
+**Correctness after the run** (from `GET /v1/admin/metrics` and Redis):
 
 | Metric | Value |
 |---|---|
 | `dlq_depth` | 0 |
 | `ingestion_lock_contention` | 0 |
 | `contention_requeue_exhaustion` | 0 |
+| `WatchErrors` | 0 (counted via the `metrics:watch_errors` Redis counter across 4 concurrent ARQ workers) |
 
-*(Single worker; cross-worker claim contention and WatchErrors not exercised in this run — see multi-process scaling table above for 4-worker claim verification)*
+**Duplicate-send check (single-worker run):** 3 unique collision keys, ~650 requests each (1,949 total) → 3 delivered once, 0 duplicates (in-memory gateway map, valid within one process). Not re-verified in the 4-worker run.
 
-**Duplicate-send check:** 3 unique collision keys, each sent ~650 times (1,949 total requests) → 3 delivered once, 0 duplicate deliveries (counted via mock gateway adapter `was_received_map` and Redis terminal cache).
+### Ingestion Comparison: 1 ARQ Worker vs. 4 ARQ Workers
 
-Full report: [`benchmarks/results/locust_report.html`](benchmarks/results/locust_report.html)
+HTTP ingestion rate is likely API-bound (`uvicorn` event loop and Redis round-trip latency), not worker-bound. Adding worker processes scales background queue-draining capacity rather than HTTP ingestion throughput (on a single development machine, additional worker processes also compete for CPU cycles and Docker socket bandwidth):
+
+| Metric | 1 ARQ Worker | 4 ARQ Workers |
+|---|---|---|
+| Ingestion Throughput | 186.6 req/s | 136.6 req/s |
+| Total Requests (60 s) | 10,922 | 8,151 |
+| Latency p50 / p95 / p99 | 470 / 750 / 2500 ms | 650 / 2600 / 2800 ms |
+| Failures | 0 | 2 (0.02% socket reset) |
+| WatchErrors (Claim Contention) | N/A (single worker) | **0** (counted via `metrics:watch_errors`) |
+
+Full reports: [`benchmarks/results/locust_4w_report.html`](benchmarks/results/locust_4w_report.html) (4 workers) | [`benchmarks/results/locust_report.html`](benchmarks/results/locust_report.html) (1 worker)
 
 ---
 
