@@ -6,43 +6,26 @@ A high-throughput, idempotent notification dispatch system built with Python, Fa
 
 ## Architecture Overview
 
-```
-                      +-----------------------------+
-                      |         HTTP Client         |
-                      +-----------------------------+
-                                     |
-                                     | POST /v1/notifications
-                                     v
-                      +-----------------------------+
-                      |      FastAPI Ingestion      |
-                      |  (Combined Lock + Rate Lua) |
-                      +-----------------------------+
-                                     |
-                         +-----------+-----------+
-                         |                       |
-                     (Enqueue)               (Response)
-                         |                       |
-                         v                       v
-                  +-------------+         202 Accepted /
-                  | Redis (ARQ) |         Cached Response
-                  +-------------+
-                         |
-                         | Atomic Lua Claim
-                         v
-              +---------------------+
-              |    ARQ Worker(s)    |
-              +---------------------+
-              | 1. State Guard      |  (SENDING / SENT)
-              | 2. Reconcile Lock   |  (Fencing Token)
-              | 3. Gateway Dispatch |  (Idempotent Mock/Provider)
-              +---------------------+
-                   |             |
-               (Success)      (Max Contention / Failure)
-                   |             |
-                   v             v
-             Delivery Ack    +------------------------+
-                             | PostgreSQL DLQ Table   |
-                             +------------------------+
+```mermaid
+flowchart TD
+    C["HTTP Client"] -->|"POST /v1/notifications"| I["FastAPI Ingestion<br/>combined lock + rate-limit Lua, 1 round-trip"]
+    I -->|"rate limit exceeded"| R429["429 Too Many Requests"]
+    I -->|"duplicate idempotency_key"| DUP["202 cached / in-flight"]
+    I -->|"new job"| Q[("Redis / ARQ queue")]
+    I -->|"accepted"| OK["202 Accepted"]
+
+    Q -->|"atomic claim<br/>LUA_BATCH_CLAIM_SCRIPT"| G1
+
+    subgraph W["ARQ Worker(s)"]
+        direction TB
+        G1["1. State guard<br/>SENDING / SENT"] --> G2["2. Reconcile lock<br/>fencing token, on SENDING collision"]
+        G2 --> G3["3. Gateway dispatch<br/>mock gateway"]
+    end
+
+    G3 -->|"success"| ACK["Delivery ack, state = SENT"]
+    G1 -.->|"claim collision: jittered backoff requeue"| Q
+    G1 -->|"attempts exceed CONTENTION_MAX_ATTEMPTS"| DLQ[("PostgreSQL DLQ")]
+    DLQ -->|"POST /v1/admin/dlq/replay"| Q
 ```
 
 ### Key Components
@@ -52,6 +35,7 @@ A high-throughput, idempotent notification dispatch system built with Python, Fa
   - Dispatches valid jobs to ARQ and returns `202 Accepted`.
   - Never writes terminal state — terminal updates are delegated to workers.
 - **Worker Three-State Guard (`SENDING` / `SENT`)**:
+  - Idempotency keys are assumed globally unique (UUIDs); worker guards and downstream delivery operate on the global key (`sent:{idempotency_key}`).
   - Guards against duplicate sends under concurrent worker claims.
   - If a collision occurs on a `SENDING` key, worker acquires a fencing-token reconcile lock before querying gateway status, eliminating duplicate-send race conditions.
 - **Atomic Job Claiming (`LuaClaimWorker`)**:
@@ -66,12 +50,12 @@ A high-throughput, idempotent notification dispatch system built with Python, Fa
 
 ## Performance
 
-Sustained throughput (steady-state, saturated-queue measurement on a Windows + Docker Desktop development environment):
+Queue preseeded with 50,000 jobs; throughput measured over a 15 s steady-state window (Windows + Docker Desktop).
 
-| Configuration        | Throughput      |
-|-----------------------|-----------------|
-| 1 ARQ worker process   | ~737 jobs/sec  |
-| 2 ARQ worker processes | ~916 jobs/sec  |
+| Configuration | Throughput |
+|---|---|
+| 1 ARQ worker process | ~737 jobs/sec |
+| 2 ARQ worker processes | ~916 jobs/sec |
 | 4 ARQ worker processes | ~1,058 jobs/sec |
 
 ### Key Optimizations:
@@ -80,6 +64,46 @@ Sustained throughput (steady-state, saturated-queue measurement on a Windows + D
 - **Multi-process Scaling**: Verified safe scaling across multiple worker processes with **0 WatchErrors**.
 
 > **Note on Environment Bottlenecks**: Throughput ceilings were root-caused via isolated benchmarks to Windows-to-WSL2-to-Docker socket translation overhead under async concurrency — not application logic or Redis capacity. A native `redis-benchmark` cross-check confirmed the Redis server itself sustains ~64,000 ops/sec with sub-millisecond latency. Native Linux deployment is expected to raise throughput ceilings substantially.
+
+---
+
+## Load Test Results (Locust)
+
+Measures HTTP **ingestion** (`POST /v1/notifications`) in requests/sec. This is separate from the worker drain rate (jobs/sec) in the Performance table above.
+
+**Environment:** Windows + Docker Desktop, 1 ARQ worker, 1 uvicorn process, Redis 7, PostgreSQL 16  
+**Command:**  
+`locust -f benchmarks/locustfile.py --host http://localhost:8000 --headless -u 100 -r 20 -t 60s --html benchmarks/results/locust_report.html --csv benchmarks/results/locust`
+
+| Metric | Result |
+|---|---|
+| Users / spawn rate / duration | 100 / 20 per sec / 60 s |
+| Total requests | 10,922 |
+| Ingestion throughput | 186.6 req/s |
+| Latency p50 / p95 / p99 | 470 / 750 / 2500 ms |
+| 202 Accepted | 10,922 |
+| 429 (expected rate limit) | 0 *(rate limiting not exercised in this run)* |
+| Unexpected failures (5xx, timeouts) | 0 |
+
+> **Note on Ingestion Latency:** Observed latency was p50 470 ms, p99 2.5 s under 100 concurrent clients. Likely contributors (not isolated): `uvicorn --reload` file-watcher overhead and a single event loop on Windows/Docker Desktop.
+
+> **Note on Rate Limiting (0 × 429):** In this run, 0 × 429s occurred because the collision tasks in `locustfile.py` generated varied user IDs (`collision-user-{uuid4()}`), keeping each user below the 5 req/60s rate limit. (By system design, duplicate hits on the same user and key also return early without consuming rate-limit tokens via `COMBINED_LOCK_RATE_LIMIT_LUA`).
+> 
+> *Key Scoping:* Idempotency keys are assumed globally unique (UUIDs). While HTTP ingestion namespaces the initial lock per user (`idempotency:{user_id}:{idempotency_key}`), the worker state guard (`sent:{idempotency_key}`) and mock gateway deduplication operate globally. Varied user IDs therefore bypassed the per-user ingestion lock and exercised reconciliation collision at the ARQ worker layer.
+
+**Correctness after the run** (from `GET /v1/admin/metrics`):
+
+| Metric | Value |
+|---|---|
+| `dlq_depth` | 0 |
+| `ingestion_lock_contention` | 0 |
+| `contention_requeue_exhaustion` | 0 |
+
+*(Single worker; cross-worker claim contention and WatchErrors not exercised in this run — see multi-process scaling table above for 4-worker claim verification)*
+
+**Duplicate-send check:** 3 unique collision keys, each sent ~650 times (1,949 total requests) → 3 delivered once, 0 duplicate deliveries (counted via mock gateway adapter `was_received_map` and Redis terminal cache).
+
+Full report: [`benchmarks/results/locust_report.html`](benchmarks/results/locust_report.html)
 
 ---
 
@@ -99,98 +123,47 @@ Sustained throughput (steady-state, saturated-queue measurement on a Windows + D
 
 - Python 3.11+
 - Docker & Docker Compose
-- `git`
 
-### 1. Clone & Setup Environment
+### 1. Setup Environment
 
 ```bash
 # Clone the repository
 git clone https://github.com/Lithinpavansai/Distributed-Notification-Engine.git
 cd Distributed-Notification-Engine
 
-# Create a virtual environment
+# Create and activate virtual environment
 python -m venv .venv
-
-# Activate the virtual environment
-# On Windows (PowerShell):
-.venv\Scripts\Activate.ps1
-# On Windows (CMD):
-.venv\Scripts\activate.bat
-# On Linux / macOS:
-source .venv/bin/activate
+source .venv/bin/activate       # On Windows: .venv\Scripts\Activate.ps1
 
 # Install dependencies
 pip install -r requirements.txt
+
+# Configure environment variables
+cp .env.example .env            # On Windows: copy .env.example .env
 ```
 
-### 2. Configure Environment Variables
-
-Create your local `.env` file by copying `.env.example`:
-
-**On Windows (PowerShell):**
-```powershell
-Copy-Item .env.example .env
-```
-
-**On Windows (CMD):**
-```cmd
-copy .env.example .env
-```
-
-**On Linux / macOS:**
-```bash
-cp .env.example .env
-```
-
-Default configuration in `.env`:
-
-```env
-# Database configuration
-POSTGRES_USER=postgres
-POSTGRES_PASSWORD=postgres
-POSTGRES_DB=notification_db
-POSTGRES_PORT=5432
-DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/notification_db
-
-# Redis configuration
-REDIS_PORT=6379
-REDIS_URL=redis://localhost:6379/0
-```
-
-### 3. Start Infrastructure with Docker Compose
-
-Launch PostgreSQL 16 and Redis 7 containers in detached mode:
+### 2. Start Infrastructure & Migrations
 
 ```bash
+# Launch PostgreSQL 16 & Redis 7 in background
 docker compose up -d
-```
 
-### 4. Run Database Migrations
-
-Apply table definitions and verify default values for the Dead Letter Queue (DLQ):
-
-```bash
+# Apply database migrations for DLQ tables
 python -m app.migrate
 ```
 
----
+### 3. Start Services
 
-## Running the Services
+- **FastAPI API Server**:
+  ```bash
+  uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+  ```
+  Interactive Swagger documentation is available at `http://localhost:8000/docs`.
 
-### Start the FastAPI API Server
-
-```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-```
-Interactive Swagger documentation is available at `http://localhost:8000/docs`.
-
-### Start the ARQ Worker
-
-In a separate terminal (with virtual environment active):
-
-```bash
-python -m app.worker
-```
+- **ARQ Worker** (in a separate terminal):
+  ```bash
+  python -m app.worker
+  ```
 
 ---
 
@@ -252,31 +225,33 @@ All admin endpoints require the header `X-User-Id: admin_user_id`.
 
 ## Running Tests & Benchmarks
 
-### Running Unit & Integration Tests
+### Unit & Integration Tests
 
 ```bash
 pytest
 ```
 
-### Running Load Tests (Locust)
+### Load Testing (Locust HTTP Ingestion)
 
 ```bash
-locust -f benchmarks/locustfile.py --host http://localhost:8000
+locust -f benchmarks/locustfile.py --host http://localhost:8000 --headless -u 100 -r 20 -t 60s --html benchmarks/results/locust_report.html --csv benchmarks/results/locust
 ```
 
-### Running Verification & Scaling Benchmarks
+### Verification & Scaling Benchmarks (Worker Drain Throughput)
+
+Commands to reproduce the worker throughput figures (~737 to ~1,058 jobs/sec):
 
 ```bash
-# Preseed queue with 50,000 jobs
+# 1. Preseed queue with 50,000 jobs
 python benchmarks/preseed_50k.py
 
-# Benchmark unpipelined baseline
+# 2. Benchmark unpipelined baseline (50,000 jobs, 15s)
 python benchmarks/test_unpipelined_50k_15s.py
 
-# Benchmark optimized pipelined worker
+# 3. Benchmark optimized pipelined worker (50,000 jobs, 15s)
 python benchmarks/run_final_50k_15s_verification.py
 
-# Test multi-process worker scaling
+# 4. Run multi-process worker scaling benchmark (1, 2, and 4 workers)
 python benchmarks/test_multi_process_scaling.py
 ```
 
@@ -284,6 +259,7 @@ python benchmarks/test_multi_process_scaling.py
 
 ## Known Limitations
 
-- **Admin Authentication**: Uses a stub header check (`X-User-Id` mapped to an in-memory role table) for local demo purposes. A production deployment should implement JWT/OAuth2 authentication.
-- **Adaptive Reconcile Lock TTL**: Reconcile lock TTL uses a bootstrap default. The dynamic adaptation path (calculating TTL from rolling p99 queue depth and processing latency) is designed with sample ingestion metrics, but queue-depth sampling is currently stubbed.
-- **Environment-Bound Throughput**: Reported throughput figures reflect a Windows/WSL2/Docker Desktop development machine. Native Linux execution without container virtualization socket overhead will yield higher throughput.
+- **Mock Notification Gateway**: External notification dispatch is handled by an in-memory mock gateway (`MockGatewayAdapter`) for testing and local benchmarking rather than live third-party provider integrations (e.g., Twilio, SendGrid, FCM).
+- **Adaptive Reconcile-Lock TTL**: The dynamic TTL formula based on rolling p99 queue depth and processing latency is implemented, but real-time queue-depth sampling is currently stubbed and falls back to a bootstrap default.
+- **Admin Authentication**: Uses a stub header check (`X-User-Id` mapped to an in-memory role table) for demonstration purposes. A production deployment should implement JWT/OAuth2 authentication.
+- **Virtualization Socket Overhead**: Reported throughput figures reflect a Windows + Docker Desktop (WSL2) development machine with virtualization socket translation overhead under async concurrency. Native Linux deployment is expected to achieve higher throughput ceilings.
