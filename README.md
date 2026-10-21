@@ -2,6 +2,8 @@
 
 A high-throughput, idempotent notification dispatch system built with Python, FastAPI, Redis, PostgreSQL, and ARQ. Designed around at-least-once delivery guarantees, atomic rate-limiting, and duplicate-send protection under concurrent load.
 
+**Write-up:** [How I removed 8,153 aborted job claims](WRITEUP.md)
+
 ---
 
 ## Architecture Overview
